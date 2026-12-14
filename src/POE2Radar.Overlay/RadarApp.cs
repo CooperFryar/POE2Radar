@@ -14,8 +14,8 @@ namespace POE2Radar.Overlay;
 /// <summary>
 /// Drives the PoE2 radar: per-tick resolve chain → read player/entities/terrain/map → render.
 /// Read-only. Render rate is configurable (RadarSettings.FpsCap, default 60 Hz; player blip tracks
-/// live); the heavier entity/terrain walk runs at ~30 Hz. Projection scale/offset are tweakable live
-/// via hotkeys for calibration.
+/// live); the heavier entity/terrain walk runs at ~30 Hz. Radar-map scale and offset are adjustable
+/// in the dashboard.
 /// </summary>
 public sealed class RadarApp : IDisposable
 {
@@ -209,12 +209,18 @@ public sealed class RadarApp : IDisposable
     private nint _gameHwnd;
     private volatile bool _shutdown;
 
-    // ── Auto-flask (opt-in input). Foreground + in-game gated; F8 master kill-switch.
+    private const int RadarMapVk = 0xC0; // VK_OEM_3, backtick on US keyboards
+    private const int ShiftVk = 0x10;
+    private readonly RadarMapView _radarMap = new();
+    private NumVec2 _radarPlayerGrid;
+    private bool _radarWheelActive;
+
+    // ── Auto-flask (opt-in input). Foreground + in-game gated; controlled by F8 and the dashboard.
     //    Flask keys are configurable in RadarSettings (LifeKey/ManaKey). ──
-    private bool _autoFlask;                               // restored from settings in ctor; toggle with F8
     private readonly bool _inputEnabled;
+    private bool AutoFlaskOn => _inputEnabled && _settings.AutoFlaskEnabled;
+    private bool _flaskKeyWasDown;
     private DateTime _lifeFiredAt = DateTime.MinValue, _manaFiredAt = DateTime.MinValue;
-    private DateTime _nextToggleAt = DateTime.MinValue;
     private DateTime _nextPathKeyAt = DateTime.MinValue;
     private DateTime _nextBrowserAt = DateTime.MinValue;
     private float _hpPct = 100f, _manaPct = 100f, _esPct = 100f;
@@ -280,7 +286,6 @@ public sealed class RadarApp : IDisposable
         _reader = reader;
         _settings = RadarSettings.Load();
         _inputEnabled = inputEnabled;
-        _autoFlask = inputEnabled && _settings.AutoFlaskEnabled;
         Console.WriteLine($"Settings: {RadarSettings.FilePath}");
         Console.WriteLine($"Entity names: {EntityNameResolver.Shared.Count} mappings; zones: {ZoneGuide.Shared.Count}");
         _live = new Poe2Live(reader, gameStateSlot);
@@ -299,6 +304,7 @@ public sealed class RadarApp : IDisposable
         // Clicking a legend row toggles that landmark in the path selection. Purely local UI — the
         // click lands on our own overlay window (never forwarded to the game). See UpdateClickThrough.
         _window.OnClientClick = OnOverlayClick;
+        _window.WheelScrolled += OnRadarWheelScrolled;
         _hidden = new HiddenEntities(Path.Combine(ConfigDir, "hidden_entities.json"));
         _watched = new WatchedEntities(Path.Combine(ConfigDir, "watched_entities.json"));
         _landmarkPatterns = new LandmarkPatterns(Path.Combine(ConfigDir, "landmark_patterns.json"));
@@ -552,10 +558,11 @@ public sealed class RadarApp : IDisposable
         Console.WriteLine($"Hidden entities: {_hidden.Count} pattern(s); display rules: {_displayRules.Count}; known mods: {_modCatalog.Count}");
         _api = new ApiServer(() => _state, _settings, GetNavSelection, ToggleNavTarget, ClearNavSelection,
                              _hidden, _displayRules, _landmarkStore, CurrentTilePaths, () => _modCatalog.All, PricesJson, AtlasJson, SetAtlasSelection,
-                             SetAtlasHighlight, port: _settings.ApiPort);
+                             SetAtlasHighlight, port: _settings.ApiPort,
+                             setAutoFlask: _inputEnabled ? enabled => _settings.AutoFlaskEnabled = enabled : null);
         try { _api.Start(); Console.WriteLine($"Dashboard at {DashboardUrl}"); }
         catch (Exception ex) { Console.Error.WriteLine($"API server disabled: {ex.Message}"); }
-        Console.WriteLine("Hotkeys: F6=add nearest path target  F7=clear path targets  "
+        Console.WriteLine("Hotkeys: `=radar map  F6=add nearest path target  F7=clear path targets  "
                           + "F8=auto-flask  F9=quit  F12=open dashboard");
         Console.WriteLine("         F10 (Atlas open) = inspect hovered tile (dumps map name + code + content"
                           + " to console for web-UI filters) and set route START->END (3rd press resets)");
@@ -1049,9 +1056,11 @@ public sealed class RadarApp : IDisposable
     private void Tick()
     {
         var t0 = System.Diagnostics.Stopwatch.GetTimestamp();   // no per-frame Stopwatch allocation
-        HandleHotkeys();
+        var realActive = _gameHwnd != 0 && GetForegroundWindow() == _gameHwnd;
+        HandleHotkeys(realActive);
 
         var inGame = _liveRender.TryResolve(out var inGameState, out var areaInstance, out var localPlayer);
+        _radarMap.UpdateVisibility(Down(RadarMapVk), realActive && inGame && !Down(ShiftVk));
         var player = NumVec2.Zero;
         POE2Radar.Core.Game.Vector3? playerWorld = null;   // live player feet (incl. Z) for the world-ground route anchor
         var map = default(Poe2Live.MapUi);
@@ -1074,7 +1083,9 @@ public sealed class RadarApp : IDisposable
         {
             _areaInstanceForApi = areaInstance; // for /api/tiles (read by _liveApi on the HTTP thread)
             _inGameStateForApi = inGameState;   // for /api/atlas + F10 route pick
-            _areaHash = _liveRender.AreaHash(areaInstance);
+            var areaHash = _liveRender.AreaHash(areaInstance);
+            if (areaHash != _areaHash) _radarMap.ResetPan();
+            _areaHash = areaHash;
 
             player = _liveRender.PlayerGrid(localPlayer) ?? NumVec2.Zero;
             playerWorld = _liveRender.PlayerWorld(localPlayer);   // same Render read PlayerGrid uses; live each frame
@@ -1174,14 +1185,20 @@ public sealed class RadarApp : IDisposable
         var monoliths = worldFresh && mr.AreaHash == _areaHash
             ? mr.Markers : (IReadOnlyList<MonolithMarker>)Array.Empty<MonolithMarker>();
 
-        _state = new RadarState(inGame, snap.AreaHash, snap.AreaLevel, map.IsVisible, map.Zoom, player,
-            snap.Entities, snap.Landmarks, _hpPct, _manaPct, _esPct, _autoFlask, _flaskNote,
-            snap.AreaCode, _charName, snap.CharLevel, _worldMs, _renderMs, mr.Markers, _fps,
-            ex.Open, ex.Summary, ex.Offered, ex.Wanted, ex.HaveQty, ex.FillNote);
-
-        var realActive = _gameHwnd != 0 && GetForegroundWindow() == _gameHwnd;
         // "Always show" draws the overlay even when PoE2 isn't focused (for dashboard calibration).
         var drawActive = realActive || _settings.AlwaysShowOverlay;
+        var radarMapVisible = RadarMapView.ShouldDraw(_radarMap.IsEnabled, inGame, drawActive, map.IsVisible, ar.Open);
+        _radarPlayerGrid = player;
+        _radarWheelActive = radarMapVisible && realActive;
+        _window.SetWheelCapture(_radarWheelActive);
+        if (!radarMapVisible) _radarMap.ResetPan();
+        var (radarMapAnchor, radarMapOffset) = _radarMap.ProjectFrom(player, Environment.TickCount64);
+
+        _state = new RadarState(inGame, snap.AreaHash, snap.AreaLevel, map.IsVisible, map.Zoom, player,
+            snap.Entities, snap.Landmarks, _hpPct, _manaPct, _esPct, AutoFlaskOn, _flaskNote,
+            snap.AreaCode, _charName, snap.CharLevel, _worldMs, _renderMs, mr.Markers, _fps,
+            ex.Open, ex.Summary, ex.Offered, ex.Wanted, ex.HaveQty, ex.FillNote, radarMapVisible);
+
         var atlasProj = AtlasProjection(); // resolution-correct (auto from window height) or manual calib
         var ctx = new RenderContext(
             InGame: inGame,
@@ -1190,7 +1207,10 @@ public sealed class RadarApp : IDisposable
             WindowHeight: _window.Height,
             PlayerGrid: player,
             PlayerWorld: playerWorld,
-            Map: map,
+            RadarMapVisible: radarMapVisible,
+            GameMapVisible: map.IsVisible,
+            RadarMapAnchor: radarMapAnchor,
+            RadarMapOffset: radarMapOffset,
             Entities: entities,
             Landmarks: landmarks,
             AreaHash: _areaHash,
@@ -1670,7 +1690,7 @@ public sealed class RadarApp : IDisposable
         }
         _hpPct = v.HpPct; _manaPct = v.ManaPct; _esPct = v.EsPct;
 
-        if (!_autoFlask) { _flaskNote = _inputEnabled ? "OFF (F8)" : "OFF (research mode)"; return; }
+        if (!AutoFlaskOn) { _flaskNote = _inputEnabled ? "OFF" : "OFF (input disabled for this session)"; return; }
         if (v.HpCur <= 0) { _flaskNote = "paused (character dead)"; return; }
         if (GetForegroundWindow() != _gameHwnd) { _flaskNote = "paused (PoE2 not focused)"; return; }
         _flaskNote = "armed";
@@ -1700,26 +1720,29 @@ public sealed class RadarApp : IDisposable
         }
     }
 
-    /// <summary>Poll overlay hotkeys: F8 auto-flask toggle, F9 quit, F12 dashboard, F6/F7 path targets.
-    /// Map calibration is web-config-only (no in-game keys, to avoid accidental presses).</summary>
-    private void HandleHotkeys()
+    private void OnRadarWheelScrolled(int horizontal, int vertical)
     {
-        // F8 master kill-switch for auto-flask (debounced).
-        if (_inputEnabled && Down(0x77) && DateTime.UtcNow >= _nextToggleAt)
+        if (_radarWheelActive && GetForegroundWindow() == _gameHwnd)
+            _radarMap.Pan(horizontal, vertical, Down(ShiftVk), _radarPlayerGrid, Environment.TickCount64);
+    }
+
+    /// <summary>Poll overlay hotkeys for flasks, shutdown, dashboard, and path targets.</summary>
+    private void HandleHotkeys(bool gameFocused)
+    {
+        var flaskKeyDown = Down(0x77); // F8
+        if (_inputEnabled && gameFocused && flaskKeyDown && !_flaskKeyWasDown)
         {
-            _autoFlask = !_autoFlask;
-            _nextToggleAt = DateTime.UtcNow.AddMilliseconds(300);
-            _settings.AutoFlaskEnabled = _autoFlask;   // persist so the choice survives a restart
+            _settings.AutoFlaskEnabled = !AutoFlaskOn;
             _settings.Save();
-            Console.WriteLine($"\nAuto-flask: {(_autoFlask ? "ON" : "OFF")}");
+            Console.WriteLine($"\nAuto-flask: {(AutoFlaskOn ? "ON" : "OFF")}");
         }
+        _flaskKeyWasDown = flaskKeyDown;
         // F9 quits the overlay (besides the tray-icon Exit).
         if (Down(0x78)) { Console.WriteLine("\nF9 — exiting."); RequestShutdown(); }
 
         // F12 opens the web dashboard in the default browser — only while PoE2 is the foreground
         // window (debounced). Purely launches a browser; sends nothing to the game.
-        if (Down(0x7B) && DateTime.UtcNow >= _nextBrowserAt
-            && _gameHwnd != 0 && GetForegroundWindow() == _gameHwnd)
+        if (gameFocused && Down(0x7B) && DateTime.UtcNow >= _nextBrowserAt)
         {
             _nextBrowserAt = DateTime.UtcNow.AddMilliseconds(800);
             OpenDashboard();

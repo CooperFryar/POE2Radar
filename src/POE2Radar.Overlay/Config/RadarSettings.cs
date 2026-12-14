@@ -156,10 +156,14 @@ public sealed class RadarSettings
     // user who deletes the rule keeps it gone. Fresh configs get them via DisplayRules.BuildDefault.
     public bool BuiltInTileRulesSeeded { get; set; }
 
-    // ── Auto-flask master enable (the F8 in-game kill-switch persists here so a disabled state survives
-    //    a restart). Defaults off. This is
-    //    deliberately NOT writable via the HTTP API — automation is only ever armed from the local F8 key. ──
-    public bool AutoFlaskEnabled { get; set; }
+    private volatile bool _autoFlaskEnabled;
+
+    // The dashboard and the F8 hotkey share this preference. It defaults off.
+    public bool AutoFlaskEnabled
+    {
+        get => _autoFlaskEnabled;
+        set => _autoFlaskEnabled = value;
+    }
 
     // ── Auto-flask thresholds + per-flask cooldowns (milliseconds). ──
     // What the (single) life-flask key triggers on: "Health" watches HP% only (default — unchanged
@@ -309,18 +313,23 @@ public sealed class RadarSettings
         return changed;
     }
 
+    private readonly object _saveLock = new();
+
     /// <summary>Persist current settings to disk. Never throws on IO error — logs and continues.</summary>
     public void Save()
     {
-        try
+        lock (_saveLock)
         {
-            var dir = Path.GetDirectoryName(FilePath);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.WriteAllText(FilePath, JsonSerializer.Serialize(this, Json));
-        }
-        catch (Exception ex)
-        {
-            Console.Error.WriteLine($"Settings save failed: {ex.Message}");
+            try
+            {
+                var dir = Path.GetDirectoryName(FilePath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                File.WriteAllText(FilePath, JsonSerializer.Serialize(this, Json));
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"Settings save failed: {ex.Message}");
+            }
         }
     }
 }

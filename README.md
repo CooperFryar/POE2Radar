@@ -3,7 +3,7 @@
 An external, mostly read-only **map/radar overlay for Path of Exile 2**.
 
 It attaches to the PoE2 client, reads game state directly out of process memory (no injection, no
-hooks), and draws a terrain + entity overlay on top of the game's map — plus an optional auto-flask
+hooks), and draws a separate terrain and entity map — plus an optional auto-flask
 quality-of-life feature.
 
 The overlay runs without outbound internet requests. Its dashboard serves game data over the local
@@ -14,8 +14,10 @@ The overlay reads the game's process memory. Using it can put your account at ri
 
 ## Features
 
-- **Map overlay** — when the in-game map is open, draws the walkable-terrain mask + entity dots,
-  projected player-centered onto the game's map.
+- **Radar map** — press **backtick** to show or hide the player-centered terrain and entity map.
+  Scroll to pan vertically. Tilt the wheel or hold Shift while scrolling to pan horizontally. The
+  radar resumes following your character after two seconds without scrolling. PoE2's own map takes
+  priority when open.
 - **Entity radar** — alive enemies (red), NPCs, chests, area transitions, other players, and
   **POIs** (anything the game flags with a minimap icon) shown with a ring. Optional world-space
   **HP bars** over monsters.
@@ -33,15 +35,15 @@ The overlay reads the game's process memory. Using it can put your account at ri
   map *before* you open it, and prices on the **Runeforge** (Runeshape Combinations) panel.
 - **Monster threat detection** — flags dangerous rare/magic monster mods and auras.
 - **Navigation** — pick any landmark, POI, or entity as a destination and the overlay draws a
-  smoothed A* route to it: on the in-game map when it's open, or as waypoints on the world ground
-  when it's closed. Multi-select (each route its own color). Auto-nav patterns (e.g. the expedition
+  smoothed A* route to it on the radar map or as waypoints on the world ground when both maps
+  are closed. Multi-select (each route its own color). Auto-nav patterns (e.g. the expedition
   encounter) re-acquire their target automatically in each new zone.
 - **Customizable icons & display rules** — per-rule icon shape/color/size/opacity, editable live in
   the dashboard; drop your own `*.svg` into the `icons/` folder next to the exe to add or override
   any icon.
 - **Auto-flask** (opt-in input) — presses the life/mana flask key below a Life, Energy Shield, or
   mana threshold (selectable). Hard-gated: only when PoE2 is the foreground window, with cooldowns
-  and an **F8 kill-switch**.
+  and a switch in the dashboard or via **F8**. Auto-flask starts off with fresh settings.
 - **Web dashboard** (`http://127.0.0.1:7777`, or **F12** in-game) — a local control panel: a
   searchable list of every entity/landmark you can click to navigate to, plus settings tabs (radar
   display + icon styling, monster HP bars, atlas tracking, loot value display, monster-mod
@@ -70,10 +72,9 @@ Building may contact NuGet to restore dependencies.
 To **exit**: right-click the **POE2Radar system-tray icon → Exit**, or press **F9** (or close the
 console window).
 
-Hotkeys: **F8** toggles auto-flask; **F9** quits; **F12** opens the web dashboard; **F6** routes to
-the nearest landmark/POI and **F7** clears routes; **F10** (with the Atlas open) inspects the
-hovered tile and sets a route start/end. All other settings live in the dashboard (no calibration
-hotkeys, to avoid accidental presses).
+Press **F6** to route to the nearest landmark or point of interest and **F7** to clear routes.
+With the Atlas open, **F10** inspects the hovered tile and sets a route start or end.
+**F8** toggles auto-flask, **F9** quits, and **F12** opens the dashboard.
 
 ## Architecture
 

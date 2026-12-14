@@ -43,6 +43,12 @@ public sealed class OverlayWindow : IDisposable
     /// </summary>
     public Action<int, int>? OnClientClick;
 
+    /// <summary>Reports horizontal and vertical wheel deltas. One detent is 120 units.</summary>
+    public event Action<int, int>? WheelScrolled;
+
+    private bool _wheelCaptureEnabled;
+    private bool _wheelRegistered;
+
     private const uint WmTrayCallback = OverlayNative.WM_APP + 1;
     private const uint MenuExitId = 1;
     private bool _trayAdded;
@@ -316,6 +322,51 @@ public sealed class OverlayWindow : IDisposable
         OverlayNative.SetWindowLongPtrW(_hwnd, OverlayNative.GWL_EXSTYLE, (nint)ex);
     }
 
+    /// <summary>Start or stop observing wheel input on the window thread.</summary>
+    public void SetWheelCapture(bool enabled)
+    {
+        if (_hwnd == 0 || enabled == _wheelCaptureEnabled) return;
+        _wheelCaptureEnabled = enabled;
+        SetRawMouseRegistration(enabled);
+    }
+
+    private unsafe void SetRawMouseRegistration(bool enabled)
+    {
+        if (_wheelRegistered == enabled) return;
+
+        var device = new OverlayNative.RAWINPUTDEVICE
+        {
+            usUsagePage = OverlayNative.HID_USAGE_PAGE_GENERIC,
+            usUsage = OverlayNative.HID_USAGE_GENERIC_MOUSE,
+            dwFlags = enabled ? OverlayNative.RIDEV_INPUTSINK : OverlayNative.RIDEV_REMOVE,
+            hwndTarget = enabled ? _hwnd : 0,
+        };
+        if (OverlayNative.RegisterRawInputDevices(&device, 1, (uint)sizeof(OverlayNative.RAWINPUTDEVICE)))
+        {
+            _wheelRegistered = enabled;
+        }
+        else
+        {
+            var action = enabled ? "start" : "stop";
+            Console.Error.WriteLine($"Could not {action} observing the mouse wheel (Win32 error {Marshal.GetLastPInvokeError()}).");
+        }
+    }
+
+    private static unsafe (int Horizontal, int Vertical) ReadWheel(nint rawInput)
+    {
+        OverlayNative.RAWINPUTMOUSE input = default;
+        var size = (uint)sizeof(OverlayNative.RAWINPUTMOUSE);
+        var bytesRead = OverlayNative.GetRawInputData(
+            rawInput, OverlayNative.RID_INPUT, &input, ref size, (uint)sizeof(OverlayNative.RAWINPUTHEADER));
+        if (bytesRead != sizeof(OverlayNative.RAWINPUTMOUSE) || input.Header.dwType != OverlayNative.RIM_TYPEMOUSE)
+            return default;
+
+        var flags = input.Mouse.usButtonFlags;
+        var delta = input.Mouse.WheelDelta;
+        return ((flags & OverlayNative.RI_MOUSE_HWHEEL) != 0 ? delta : 0,
+                (flags & OverlayNative.RI_MOUSE_WHEEL) != 0 ? delta : 0);
+    }
+
     public bool PumpMessages()
     {
         while (OverlayNative.PeekMessageW(out var msg, 0, 0, 0, OverlayNative.PM_REMOVE))
@@ -344,8 +395,19 @@ public sealed class OverlayWindow : IDisposable
             OnClientClick?.Invoke(x, y);
             return 0;
         }
+        if (msg == OverlayNative.WM_INPUT)
+        {
+            var (horizontal, vertical) = _wheelCaptureEnabled && _wheelRegistered ? ReadWheel(lParam) : default;
+            // Windows cleans up the raw input handle after we read it.
+            OverlayNative.DefWindowProcW(hwnd, msg, wParam, lParam);
+            if (horizontal != 0 || vertical != 0)
+                WheelScrolled?.Invoke(horizontal, vertical);
+            return 0;
+        }
         if (msg == OverlayNative.WM_DESTROY)
         {
+            _wheelCaptureEnabled = false;
+            SetRawMouseRegistration(false);
             OverlayNative.PostQuitMessage(0);
             return 0;
         }
@@ -354,6 +416,8 @@ public sealed class OverlayWindow : IDisposable
 
     public void Dispose()
     {
+        _wheelCaptureEnabled = false;
+        SetRawMouseRegistration(false);
         RemoveTrayIcon();
         _renderTarget?.Dispose();
         _dwriteFactory?.Dispose();

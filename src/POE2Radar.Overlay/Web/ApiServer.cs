@@ -20,6 +20,7 @@ public sealed class ApiServer : IDisposable
     private readonly string _origin;
     private readonly Func<RadarState> _state;
     private readonly RadarSettings _settings;
+    private readonly Action<bool>? _setAutoFlask;
     // Navigation selection controller, supplied by RadarApp. These only mutate the draw-only path
     // selection — they NEVER send input to the game.
     private readonly Func<IReadOnlyList<(string Id, int Slot)>> _navGet;
@@ -60,13 +61,15 @@ public sealed class ApiServer : IDisposable
         Func<object>? atlasProvider = null,
         Action<IReadOnlyList<long>>? atlasSelect = null,
         Action<IReadOnlyList<(string tag, string color, bool track, bool nav, bool arrow)>>? atlasHighlight = null,
-        int port = 7777)
+        int port = 7777,
+        Action<bool>? setAutoFlask = null)
     {
         _state = state;
         _atlas = atlasProvider;
         _atlasSelect = atlasSelect;
         _atlasHighlight = atlasHighlight;
         _settings = settings;
+        _setAutoFlask = setAutoFlask;
         _navGet = navGet;
         _navToggle = navToggle;
         _navClear = navClear;
@@ -163,7 +166,7 @@ public sealed class ApiServer : IDisposable
                     s.InGame, areaCode = s.AreaCode, areaHash = s.AreaHash, areaLevel = s.AreaLevel,
                     areaName = ZoneGuide.Shared.FriendlyName(s.AreaCode),
                     areaAct = ZoneGuide.Shared.Area(s.AreaCode)?.Act ?? 0,
-                    mapVisible = s.MapVisible, zoom = s.Zoom,
+                    mapVisible = s.MapVisible, radarMapVisible = s.RadarMapVisible, zoom = s.Zoom,
                     hpPct = s.HpPct, manaPct = s.ManaPct, esPct = s.EsPct, autoFlask = s.AutoFlask, flask = s.FlaskNote,
                     player = new { x = s.Player.X, y = s.Player.Y },
                     entityCount = s.Entities.Count,
@@ -461,6 +464,8 @@ public sealed class ApiServer : IDisposable
         scaleMul = _settings.ScaleMul,
         offX = _settings.OffX,
         offY = _settings.OffY,
+        autoFlaskAvailable = _setAutoFlask is not null,
+        autoFlaskEnabled = _setAutoFlask is not null && _settings.AutoFlaskEnabled,
         lifeFlaskMode = _settings.LifeFlaskMode,
         lifeThresholdPct = _settings.LifeThresholdPct,
         esThresholdPct = _settings.EsThresholdPct,
@@ -486,7 +491,7 @@ public sealed class ApiServer : IDisposable
         atlasGroups = _settings.AtlasGroups,
     };
 
-    /// <summary>Apply only whitelisted radar/visual keys from a posted JSON object; persists on change.</summary>
+    /// <summary>Apply only supported keys from a posted JSON object and persist the changes.</summary>
     private string[] ApplySettings(string body)
     {
         var applied = new List<string>();
@@ -516,6 +521,10 @@ public sealed class ApiServer : IDisposable
                 case "hpBarMagic" when TryBool(p.Value, out var b): _settings.HpBarMagic = b; applied.Add(p.Name); break;
                 case "hpBarRare" when TryBool(p.Value, out var b): _settings.HpBarRare = b; applied.Add(p.Name); break;
                 case "hpBarUnique" when TryBool(p.Value, out var b): _settings.HpBarUnique = b; applied.Add(p.Name); break;
+                case "autoFlaskEnabled" when _setAutoFlask is not null && TryBool(p.Value, out var b):
+                    _setAutoFlask(b);
+                    applied.Add(p.Name);
+                    break;
                 case "lifeFlaskMode" when p.Value.ValueKind == JsonValueKind.String && p.Value.GetString() is { } m
                     && (m is "Health" or "EnergyShield" or "Either"): _settings.LifeFlaskMode = m; applied.Add(p.Name); break;
                 case "lifeThresholdPct" when TryFloat(p.Value, out var f): _settings.LifeThresholdPct = Math.Clamp(f, 0f, 100f); applied.Add(p.Name); break;
@@ -1030,7 +1039,8 @@ public sealed record RadarState(
     IReadOnlyList<ExchangeRow>? ExchangeOffered = null,
     IReadOnlyList<ExchangeRow>? ExchangeWanted = null,
     int ExchangeHaveQty = 0,
-    string ExchangeFillNote = "")
+    string ExchangeFillNote = "",
+    bool RadarMapVisible = false)
 {
     public static readonly RadarState Empty =
         new(false, 0, 0, false, 0, System.Numerics.Vector2.Zero,

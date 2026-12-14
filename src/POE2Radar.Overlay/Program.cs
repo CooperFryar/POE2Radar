@@ -26,7 +26,7 @@ if (slot == 0)
     return 2;
 
 Console.WriteLine();
-Console.WriteLine("Radar running. Open the in-game map to see terrain + entities.");
+Console.WriteLine("Radar running. Press backtick (`) to toggle its map.");
 Console.WriteLine("Atlas: open it in-game; rings are auto-positioned. F10 over a tile = inspect its map/content/biome.");
 Console.WriteLine("Ctrl+C to exit.");
 

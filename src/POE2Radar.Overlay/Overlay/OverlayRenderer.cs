@@ -112,9 +112,9 @@ public sealed class OverlayRenderer : IDisposable
             {
                 DrawNameplates(rt, ctx);                   // world-space HP bars over hostile mobs
                 DrawItemLabels(rt, ctx);                   // priced unique drops over their loot icons
-                if (ctx.Map.IsVisible)
+                if (ctx.RadarMapVisible)
                     DrawMap(rt, ctx);                      // terrain + dots + on-map path polylines
-                else
+                else if (!ctx.GameMapVisible)
                     DrawPathsWorld(rt, ctx);               // ground waypoints + lines when the map is closed
 
                 // The navigation-menu widget is ALWAYS interactive in-game (map open or not). It
@@ -989,12 +989,10 @@ public sealed class OverlayRenderer : IDisposable
 
     private void DrawMap(ID2D1RenderTarget rt, RenderContext ctx)
     {
-        // MapCenter = window center + DefaultShift(0,-20) + Shift + manual offset.
-        var center = new NumVec2(
-            ctx.WindowWidth  * 0.5f + ctx.Map.ShiftX + ctx.OffsetX,
-            ctx.WindowHeight * 0.5f + ctx.Map.ShiftY - 20f + ctx.OffsetY);
-        var scale = ctx.Map.Zoom * (ctx.WindowHeight / 677f) * ctx.ScaleMul;
-        var player = ctx.PlayerGrid;
+        var center = new NumVec2(ctx.WindowWidth * 0.5f + ctx.OffsetX, ctx.WindowHeight * 0.5f + ctx.OffsetY)
+                     + ctx.RadarMapOffset;
+        var scale = (ctx.WindowHeight / 677f) * ctx.ScaleMul;
+        var anchor = ctx.RadarMapAnchor;
 
         // Terrain bitmap, projected via the same affine grid→screen transform.
         if (ctx.ShowTerrain && ctx.Terrain is { } t)
@@ -1008,9 +1006,9 @@ public sealed class OverlayRenderer : IDisposable
             _terrain.EnsureBuiltRaw(t.Walkable, t.Width, t.Height, ctx.AreaHash, inTransition: false, terrainStyle);
             if (_terrain.Bitmap is { } bmp)
             {
-                var p00 = Project(new NumVec2(0, 0), player, center, scale);
-                var p10 = Project(new NumVec2(t.Width, 0), player, center, scale);
-                var p01 = Project(new NumVec2(0, t.Height), player, center, scale);
+                var p00 = Project(new NumVec2(0, 0), anchor, center, scale);
+                var p10 = Project(new NumVec2(t.Width, 0), anchor, center, scale);
+                var p01 = Project(new NumVec2(0, t.Height), anchor, center, scale);
                 var ex = (p10 - p00) / t.Width;
                 var ey = (p01 - p00) / t.Height;
                 var prev = rt.Transform;
@@ -1032,7 +1030,7 @@ public sealed class OverlayRenderer : IDisposable
             var rule = ctx.Resolve?.Invoke(e);
             if (rule is null || rule.Hide) continue;
 
-            var p = Project(new NumVec2(e.Grid.X, e.Grid.Y), player, center, scale);
+            var p = Project(new NumVec2(e.Grid.X, e.Grid.Y), anchor, center, scale);
             _bStyle!.Color = ParseColor(rule.Color, rule.Opacity);
             DrawIcon(rt, rule.Shape, p, rule.Size, _bStyle, filled: true);
             if (!string.IsNullOrEmpty(rule.Label))
@@ -1056,7 +1054,7 @@ public sealed class OverlayRenderer : IDisposable
                 var shape = tr?.Shape ?? lmStyle.Shape;
                 var color = tr != null ? ParseColor(tr.Color, tr.Opacity) : defColor;
                 var size  = tr?.Size ?? lmStyle.Size;
-                var p = Project(new NumVec2(lm.Center.X, lm.Center.Y), player, center, scale);
+                var p = Project(new NumVec2(lm.Center.X, lm.Center.Y), anchor, center, scale);
                 _bStyle!.Color = color;
                 DrawIcon(rt, shape, p, size, _bStyle, filled: true);
                 // Rule label wins; else curated friendly label (if enabled); else the derived name.
@@ -1069,14 +1067,14 @@ public sealed class OverlayRenderer : IDisposable
         // Draw-only guidance routes: one full smoothed A* polyline per selected landmark, each in its
         // own legend color (precomputed by RadarApp). Drawn whenever a target is selected (selecting =
         // intent to navigate); not gated on ShowPath.
-        DrawPaths(rt, ctx, player, center, scale);
+        DrawPaths(rt, ctx, anchor, center, scale);
 
         // Runeshape monoliths: value-coloured ring + N badge + value/reward label.
-        DrawMonoliths(rt, ctx, player, center, scale);
+        DrawMonoliths(rt, ctx, anchor, center, scale);
 
         // Player blip on top (toggleable — some prefer no self-marker).
         if (ctx.ShowPlayerBlip)
-            rt.FillEllipse(new Ellipse(center, 5f, 5f), _bPlayer!);
+            rt.FillEllipse(new Ellipse(Project(ctx.PlayerGrid, anchor, center, scale), 5f, 5f), _bPlayer!);
     }
 
     /// <summary>

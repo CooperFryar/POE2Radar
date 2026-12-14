@@ -206,6 +206,8 @@ internal static class DashboardHtml
   .sw .knob{position:absolute; top:3px; left:3px; width:15px; height:15px; border-radius:50%; background:var(--ink-faint); transition:.2s}
   .sw input:checked ~ .track{background:var(--gold-deep); border-color:var(--gold)}
   .sw input:checked ~ .knob{transform:translateX(21px); background:var(--gold-bright); box-shadow:0 0 9px -1px var(--gold-bright)}
+  .sw input:focus-visible ~ .track{outline:2px solid var(--gold-bright); outline-offset:2px}
+  .sw input:disabled ~ .track,.sw input:disabled ~ .knob{opacity:.45; cursor:default}
   .numin{font-family:inherit; font-size:12px; color:var(--ink); background:#0c0a07; border:1px solid var(--line); border-radius:2px; padding:6px 9px; width:96px; text-align:right}
   .numin:focus{outline:none; border-color:var(--gold-deep)}
   .ro{color:var(--gold-bright); font-family:"Cinzel","Georgia",serif; font-size:14px}
@@ -370,7 +372,8 @@ internal static class DashboardHtml
       <div class="kv"><span>Area</span><span id="kAreaName">—</span></div>
       <div class="kv"><span>Area code</span><span id="kArea">—</span></div>
       <div class="kv"><span>Act / Level</span><span id="kAlvl">—</span></div>
-      <div class="kv"><span>Map open</span><span id="kMap">—</span></div>
+      <div class="kv"><span>Game map open</span><span id="kMap">—</span></div>
+      <div class="kv" title="Backtick toggles the radar map"><span>Radar map</span><span id="kRadarMap">—</span></div>
       <div class="kv"><span>Auto-flask</span><span id="kFlask">—</span></div>
       <div id="zoneNotes" class="znotes" hidden></div>
 
@@ -586,15 +589,20 @@ internal static class DashboardHtml
             <div class="row"><div class="rl hint-row">Edits rebuild the terrain bitmap; use &ldquo;Show terrain&rdquo; above to hide it entirely.</div></div>
           </div>
           <div class="card">
-            <h3>Map Calibration</h3>
-            <div class="row"><div class="rl">Scale multiplier<small>projection scale of the map overlay</small></div>
+            <h3>Radar Map Layout</h3>
+            <div class="row"><div class="rl">Scale multiplier<small>Sets the size of the radar map</small></div>
               <input class="numin" type="number" step="0.01" data-set="scaleMul"></div>
             <div class="row"><div class="rl">Offset X</div><input class="numin" type="number" step="1" data-set="offX"></div>
             <div class="row"><div class="rl">Offset Y</div><input class="numin" type="number" step="1" data-set="offY"></div>
-            <div class="row"><div class="rl hint-row">Adjust here &mdash; changes apply live (no in-game hotkeys).</div></div>
+            <div class="row"><div class="rl hint-row">Press <kbd>&#96;</kbd> (backtick) in PoE2 to toggle the radar map. While it is on, the radar hides when the game map opens and reappears when it closes.</div></div>
+            <div class="row"><div class="rl hint-row">Scroll to pan up or down. Tilt the wheel or hold Shift while scrolling to pan sideways. The radar follows your character again after two seconds without scrolling.</div></div>
           </div>
           <div class="card">
             <h3>Auto-Flask</h3>
+            <div class="row">
+              <div class="rl"><label for="autoFlaskEnabled">Enable auto-flask</label><small id="autoFlaskHint" role="status">Checking availability…</small></div>
+              <label class="sw"><input id="autoFlaskEnabled" type="checkbox" aria-describedby="autoFlaskHint" disabled><span class="track"></span><span class="knob"></span></label>
+            </div>
             <div class="row"><div class="rl">Life flask triggers on<small>which pool the life flask key watches &mdash; ES is ignored if your build has none</small></div>
               <select class="numin selin" data-set="lifeFlaskMode">
                 <option value="Health">Health %</option>
@@ -742,6 +750,32 @@ async function tick(){
 }
 
 /* ── settings tab (writes radar/visual + flask via the loopback-gated /api/settings) ── */
+const flaskSwitch=$('#autoFlaskEnabled');
+const flaskHint=$('#autoFlaskHint');
+let flaskAvailable=false, flaskSaving=false;
+
+function renderAutoFlaskSetting(s){
+  flaskAvailable=!!s.autoFlaskAvailable;
+  flaskSwitch.disabled=!flaskAvailable||flaskSaving;
+  if(!flaskSaving) flaskSwitch.checked=flaskAvailable&&!!s.autoFlaskEnabled;
+  flaskHint.textContent=flaskAvailable?'Only activates while PoE2 has focus.':'Unavailable for this session (--no-input).';
+}
+
+flaskSwitch.onchange=async()=>{
+  const enabled=flaskSwitch.checked;
+  flaskSaving=true;
+  flaskSwitch.disabled=true;
+  const settings=await saveSetting('autoFlaskEnabled',enabled);
+  flaskSaving=false;
+  if(settings){
+    renderAutoFlaskSetting(settings);
+  }else{
+    flaskSwitch.disabled=!flaskAvailable;
+    flaskSwitch.checked=flaskAvailable&&!!state?.autoFlask;
+    flaskHint.textContent='Auto-flask setting could not be applied.';
+  }
+};
+
 async function loadSettings(){
   try{
     const s = await getJSON('/api/settings');
@@ -751,6 +785,7 @@ async function loadSettings(){
       else if(el.classList.contains('keyin')) el.value=vkToChar(s[k]);
       else if(s[k]!==undefined) el.value=s[k];
     });
+    renderAutoFlaskSetting(s);
     hpBars = s.hpBars || null;
     terrain = s.terrain || null;
     gi = s.groundItems || {};
@@ -859,10 +894,14 @@ function wireExchange(){
 }
 async function saveSetting(key,val){
   try{
-    await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({[key]:val})});
+    const response=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({[key]:val})});
+    if(!response.ok) return null;
+    const result=await response.json();
+    if(!result.applied.includes(key)) return null;
     // Flash every on-page "saved" indicator (one per tab) — only the visible tab's is seen.
     $$('.saved').forEach(m=>{ m.classList.add('show'); clearTimeout(m._t); m._t=setTimeout(()=>m.classList.remove('show'),1100); });
-  }catch(e){}
+    return result.settings;
+  }catch(e){ return null; }
 }
 function wireSettings(){
   $$('[data-set]').forEach(el=>{
@@ -1523,7 +1562,9 @@ function renderState(){
   const act=s.areaAct||0;
   $('#kAlvl').textContent=(act?'Act '+act+' · ':'')+(s.areaLevel?('lvl '+s.areaLevel):'—');
   $('#kMap').textContent=s.mapVisible?'yes':'no';
+  $('#kRadarMap').textContent=s.radarMapVisible?'shown':'hidden';
   $('#kFlask').textContent=(s.autoFlask?'on':'off')+(s.flask?' · '+s.flask:'');
+  if(!flaskSaving) flaskSwitch.checked=flaskAvailable&&!!s.autoFlask;
   const fs=$('#flaskState'); if(fs) fs.textContent=(s.autoFlask?'ON':'OFF')+(s.flask?' · '+s.flask:'');
   $('#cEnt').textContent=s.entityCount||0;
   $('#cPoi').textContent=s.poiCount||0;

@@ -45,7 +45,18 @@ internal static partial class OverlayNative
     public const uint WM_QUIT    = 0x0012;
     public const uint WM_PAINT   = 0x000F;
     public const uint WM_SIZE    = 0x0005;
+    public const uint WM_INPUT   = 0x00FF;
     public const uint WM_LBUTTONDOWN = 0x0201;
+
+    // Raw input for the generic desktop mouse collection.
+    public const ushort HID_USAGE_PAGE_GENERIC = 0x01;
+    public const ushort HID_USAGE_GENERIC_MOUSE = 0x02;
+    public const uint RIDEV_REMOVE = 0x00000001;
+    public const uint RIDEV_INPUTSINK = 0x00000100;
+    public const uint RID_INPUT = 0x10000003;
+    public const uint RIM_TYPEMOUSE = 0;
+    public const ushort RI_MOUSE_WHEEL = 0x0400;
+    public const ushort RI_MOUSE_HWHEEL = 0x0800;
 
     // Class styles
     public const uint CS_HREDRAW = 0x0002;
@@ -85,6 +96,39 @@ internal static partial class OverlayNative
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RAWINPUTDEVICE
+    {
+        public ushort usUsagePage;
+        public ushort usUsage;
+        public uint dwFlags;
+        public nint hwndTarget;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RAWINPUTHEADER
+    {
+        public uint dwType;
+        public uint dwSize;
+        public nint hDevice;
+        public nuint wParam;
+    }
+
+    // RAWMOUSE's button union starts at offset 4. The wheel delta uses a signed 16-bit value.
+    [StructLayout(LayoutKind.Explicit, Size = 24)]
+    public struct RAWMOUSE
+    {
+        [FieldOffset(4)] public ushort usButtonFlags;
+        [FieldOffset(6)] public short WheelDelta;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RAWINPUTMOUSE
+    {
+        public RAWINPUTHEADER Header;
+        public RAWMOUSE Mouse;
+    }
+
     public delegate nint WndProc(nint hwnd, uint msg, nuint wParam, nint lParam);
 
     [LibraryImport("user32.dll", EntryPoint = "RegisterClassExW")]
@@ -102,6 +146,13 @@ internal static partial class OverlayNative
 
     [LibraryImport("user32.dll", EntryPoint = "DefWindowProcW")]
     public static partial nint DefWindowProcW(nint hwnd, uint msg, nuint wParam, nint lParam);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static unsafe partial bool RegisterRawInputDevices(RAWINPUTDEVICE* devices, uint count, uint deviceSize);
+
+    [LibraryImport("user32.dll")]
+    public static unsafe partial uint GetRawInputData(nint rawInput, uint command, RAWINPUTMOUSE* data, ref uint size, uint headerSize);
 
     [LibraryImport("user32.dll", EntryPoint = "SetLayeredWindowAttributes")]
     [return: MarshalAs(UnmanagedType.Bool)]
