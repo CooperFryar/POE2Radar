@@ -1,15 +1,13 @@
 namespace POE2Radar.Overlay.Web;
 
 /// <summary>
-/// Self-contained web dashboard served at <c>GET /</c> by <see cref="ApiServer"/>. One inlined
-/// HTML/CSS/JS document — no external assets beyond Google Fonts. The Console tab reads/writes
-/// radar/visual settings via <c>/api/settings</c> (the only writes it makes — flags + calibration,
-/// never flask/automation); the Filters tab manages watched/hidden lists via <c>/api/watched</c> /
-/// <c>/api/hidden</c>; the Dashboard tab polls the same-origin read endpoints (<c>/state</c>,
-/// <c>/entities</c>, <c>/landmarks</c>, <c>/api/nav</c>).
+/// Self-contained dashboard served by <see cref="ApiServer"/>. It uses local system fonts and
+/// communicates with the overlay through same-origin HTTP requests.
 /// </summary>
 internal static class DashboardHtml
 {
+    public const string ScriptNonceToken = "__POE2RADAR_SCRIPT_NONCE__";
+
     public const string Page = """
 <!DOCTYPE html>
 <html lang="en">
@@ -343,10 +341,6 @@ internal static class DashboardHtml
 </style>
 </head>
 <body>
-<a id="updateBanner" href="#" target="_blank" rel="noopener" hidden
-   style="display:none;align-items:center;gap:10px;padding:9px 16px;margin:0;background:#e0b341;color:#1a1400;font-weight:600;text-decoration:none">
-  <span>&#x2B06; Update available</span><span id="updateMsg" style="font-weight:400"></span><span style="margin-left:auto;text-decoration:underline">Download &rarr;</span>
-</a>
 <div class="shell">
   <header>
     <div class="mark">
@@ -629,13 +623,10 @@ internal static class DashboardHtml
 
       <section class="view" data-view="value" hidden>
         <div class="panel-grid">
-          <!-- Shared pricing config: applies to BOTH the ground overlay and the hover chip. -->
           <div class="card" style="grid-column:1/-1">
-            <h3>General Pricing <span class="tag">&middot; poe.ninja</span></h3>
-            <div class="row"><div class="rl hint-row">These apply to <b>everything priced</b> below &mdash; ground loot, hover, monolith &amp; ritual rewards. Prices come from poe.ninja for the detected league.</div></div>
-            <div class="row"><div class="rl">Price league<small>leave blank to auto-detect your league (HC/SC/Standard) from the game</small></div>
-              <input class="numin" type="text" id="giLeague" data-gi="league" placeholder="auto-detect" style="width:200px"></div>
-            <div class="row"><div class="rl">Low-listing warning<small>flag a price backed by fewer than N live listings with a &ldquo;?&rdquo; (possible mislisting). 0 = never flag</small></div>
+            <h3>Offline Pricing</h3>
+            <div class="row"><div class="rl hint-row">Values use the local price cache and can be out of date.</div></div>
+            <div class="row"><div class="rl">Low-listing warning<small>Flag a price backed by fewer than this many listings in the cache. Set to 0 to turn off the warning.</small></div>
               <input class="numin" type="number" step="1" min="0" data-gi="minQuantity"></div>
             <div class="row"><div class="rl hint-row">Pricing status: <span id="priceStatus" style="color:var(--ink-dim)">&mdash;</span></div></div>
           </div>
@@ -718,7 +709,7 @@ internal static class DashboardHtml
   </div>
 </div>
 
-<script>
+<script nonce="__POE2RADAR_SCRIPT_NONCE__">
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
 let state=null, zone=null;
@@ -731,7 +722,7 @@ $$('.tab').forEach(t=>t.onclick=()=>{
   $$('.tab').forEach(x=>x.classList.toggle('on',x===t));
   $$('.view').forEach(v=>v.hidden = v.dataset.view!==activeTab);
   if(activeTab==='settings') loadSettings();
-  if(activeTab==='value'){ loadSettings(); pollPrices(); }
+  if(activeTab==='value'){ loadSettings(); loadPriceStatus(); }
   if(activeTab==='filters') loadFilters();
   if(activeTab==='landmarks') loadLandmarks();
   if(activeTab==='atlas'){ if(!atlasData) loadAtlas(); else renderAtlas(); }
@@ -747,7 +738,6 @@ async function tick(){
     setConn(true);
     try{ zone = await getJSON('/api/zone'); }catch(e){ zone=null; }
     renderState();
-    if(activeTab==='value') pollPrices();   // keep the league/status live (prices load a few s after launch)
   }catch(e){ setConn(false); }
 }
 
@@ -783,12 +773,16 @@ function renderGround(){
   const cats=new Set((gi.categories||[]).map(c=>(c||'').toLowerCase()));
   $$('#giCats .chip').forEach(c=>c.classList.toggle('on', cats.has(c.dataset.gicat.toLowerCase())));
 }
-function saveGround(){ if(gi) saveSetting('groundItems', gi); }
+function saveGround(){
+  if(!gi) return;
+  const settings={...gi};
+  delete settings.league;
+  saveSetting('groundItems', settings);
+}
 function wireGround(){
   $$('[data-gi]').forEach(el=>{
     const k=el.dataset.gi;
     if(el.type==='checkbox') el.onchange=()=>{ gi=gi||{}; gi[k]=el.checked; saveGround(); };
-    else if(el.type==='text') el.onchange=()=>{ gi=gi||{}; gi[k]=el.value.trim(); saveGround(); };
     else el.onchange=()=>{ const v=parseFloat(el.value); if(!isNaN(v)){ gi=gi||{}; gi[k]=v; saveGround(); } };
   });
   $$('#giCats .chip').forEach(c=>c.onclick=()=>{
@@ -816,20 +810,16 @@ function wireHover(){
     else el.onchange=()=>{ const v=parseFloat(el.value); if(!isNaN(v)){ hover=hover||{}; hover[k]=v; saveHover(); } };
   });
 }
-/* ── live pricing status: shows the resolved league + load state, and uses the detected league as the
-      placeholder in the (blank = auto-detect) league field so the user can see what auto-detect picked. ── */
-async function pollPrices(){
+async function loadPriceStatus(){
+  const st = $('#priceStatus');
+  if(!st) return;
   try{
     const p = await getJSON('/api/prices');
-    const st = $('#priceStatus'); const lg = $('#giLeague');
-    if(lg && p.league) lg.placeholder = p.league + ' (auto)';
-    if(st){
-      st.textContent = p.loaded
-        ? `${p.league||'?'} — ${p.count||0} items loaded`
-        : (p.status||'loading…');
-      st.style.color = p.loaded ? 'var(--good, #3ddc97)' : 'var(--ink-dim)';
-    }
-  }catch(e){}
+    st.textContent = p.loaded
+      ? [p.status || 'Using the saved price cache', p.league, `${p.count ?? 0} items loaded`].filter(Boolean).join(' · ')
+      : p.status || 'Price cache unavailable';
+    st.style.color = p.loaded ? 'var(--good, #3ddc97)' : 'var(--ink-dim)';
+  }catch(e){ st.textContent = 'Price cache status unavailable'; }
 }
 /* ── monolith (expedition) rewards (nested object: POST the whole {monoliths}) ── */
 let mono = null;
@@ -1539,7 +1529,7 @@ function renderState(){
   $('#cPoi').textContent=s.poiCount||0;
   $('#cMon').textContent=(s.counts&&s.counts.Monster)||0;
   $('#cLm').textContent=s.landmarkCount||0;
-  $('#areaChip').innerHTML = (areaName||s.areaCode||'—') + ' <b>·</b> ' + (s.inGame?'in game':'town/menu');
+  $('#areaChip').innerHTML = esc(areaName||s.areaCode||'—') + ' <b>·</b> ' + (s.inGame?'in game':'town/menu');
 
   // Runeshape monoliths (from /state): each monolith's value-tier header (best ex · anchor · N holes)
   // with its priced reward rows. Sorted server-side by value; hidden when the area has none.
@@ -1566,22 +1556,9 @@ function renderState(){
   } else { zn.hidden=true; }
 }
 
-// Update banner: show a download link if a newer version exists on GitHub (best-effort).
-async function checkVersion(){
-  try{
-    const v=await getJSON('/api/version');
-    if(v && v.updateAvailable){
-      const b=$('#updateBanner'); if(!b) return;
-      const m=$('#updateMsg'); if(m) m.textContent=' — '+(v.latest||'')+' (you have v'+(v.current||'?')+')';
-      b.href=v.url||'#'; b.hidden=false; b.style.display='flex';
-    }
-  }catch(e){}
-}
-
 wireSettings(); wireHpBars(); wireTerrain(); wireGround(); wireHover(); wireMono(); wireExchange();
 loadIcons().then(()=>{ loadSettings(); loadFilters(); }); // Rules is the default tab
 tick(); setInterval(tick, 1000);
-checkVersion();
 </script>
 </body>
 </html>

@@ -1,4 +1,6 @@
 using System.Net;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -8,36 +10,14 @@ using POE2Radar.Overlay.Config;
 namespace POE2Radar.Overlay.Web;
 
 /// <summary>
-/// Tiny read-only HTTP API for live troubleshooting (the PoE2 stand-in for POEMCP). Serves the
-/// latest <see cref="RadarState"/> published by <see cref="RadarApp"/> each world tick.
-///
-/// Endpoints (localhost:7777, read-only — no CORS header, so only the same-origin dashboard can read them):
-///   GET /                         — the web dashboard (see <see cref="DashboardHtml"/>)
-///   GET /health                   — liveness probe
-///   GET /state                    — player, area, map visibility, entity counts by category
-///   GET /entities                 — all entities (id, category, metadata, pos, hp, dist)
-///       ?category=Monster         — filter by category (case-insensitive)
-///       &amp;alive=true               — only entities with HP &gt; 0
-///       &amp;radius=80                — only within N grid units of the player
-///       &amp;limit=50                 — cap results (default 500)
-///   GET  /api/icons               — the icon library (name + viewBox + paths) for the dashboard pickers
-///   GET  /api/settings            — current radar/visual settings (+ read-only flask mirror)
-///   POST /api/settings            — write whitelisted radar/visual settings only (flags + calibration);
-///                                   loopback-Host-gated; never exposes flask/automation writes
-///   GET  /api/nav                 — current navigation-target selection (ids + color slots)
-///   POST /api/nav                 — toggle/clear a navigation target (draw-only; never sends input to
-///                                   the game); loopback-Host-gated like POST /api/settings
-///   GET  /api/hidden              — user cull patterns (entities matching these are hidden everywhere)
-///   POST /api/hidden              — add/remove/clear a cull pattern ({add|remove|clear}); loopback-Host-gated
-///   GET  /api/watched             — user highlight rules (pattern/label/color/shape/size/enabled)
-///   POST /api/watched             — add/update/remove a highlight rule; loopback-Host-gated
-///   GET  /api/zone                — static zone reference: friendly name, act/level, flags, leveling notes
-///   GET  /api/landmark-patterns   — user tile-path patterns surfaced as landmarks (pattern/label/enabled)
-///   POST /api/landmark-patterns   — add/update/remove a landmark pattern; loopback-Host-gated
+/// Loopback HTTP API for the dashboard. It serves the latest <see cref="RadarState"/> published by
+/// <see cref="RadarApp"/> and accepts same-origin JSON writes for dashboard settings and navigation.
 /// </summary>
 public sealed class ApiServer : IDisposable
 {
     private readonly HttpListener _listener = new();
+    private readonly string _host;
+    private readonly string _origin;
     private readonly Func<RadarState> _state;
     private readonly RadarSettings _settings;
     // Navigation selection controller, supplied by RadarApp. These only mutate the draw-only path
@@ -61,8 +41,6 @@ public sealed class ApiServer : IDisposable
     private readonly Action<IReadOnlyList<long>>? _atlasSelect;
     // Atlas highlight rules (tag + colour + track/arrow) — only matching nodes draw in-game; loopback-gated.
     private readonly Action<IReadOnlyList<(string tag, string color, bool track, bool nav, bool arrow)>>? _atlasHighlight;
-    // Version/update info provider ({current, latest, updateAvailable, url}) for the dashboard banner.
-    private readonly Func<object>? _version;
     private volatile bool _running;
 
     private static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
@@ -82,14 +60,12 @@ public sealed class ApiServer : IDisposable
         Func<object>? atlasProvider = null,
         Action<IReadOnlyList<long>>? atlasSelect = null,
         Action<IReadOnlyList<(string tag, string color, bool track, bool nav, bool arrow)>>? atlasHighlight = null,
-        Func<object>? versionProvider = null,
         int port = 7777)
     {
         _state = state;
         _atlas = atlasProvider;
         _atlasSelect = atlasSelect;
         _atlasHighlight = atlasHighlight;
-        _version = versionProvider;
         _settings = settings;
         _navGet = navGet;
         _navToggle = navToggle;
@@ -100,7 +76,11 @@ public sealed class ApiServer : IDisposable
         _tiles = tilesProvider;
         _knownMods = knownModsProvider;
         _prices = pricesProvider;
-        _listener.Prefixes.Add($"http://localhost:{port}/");
+        var prefix = $"http://127.0.0.1:{port}/";
+        var address = new Uri(prefix);
+        _host = address.Authority;
+        _origin = address.GetLeftPart(UriPartial.Authority);
+        _listener.Prefixes.Add(prefix);
     }
 
     public void Start()
@@ -125,14 +105,47 @@ public sealed class ApiServer : IDisposable
 
     private void Handle(HttpListenerContext ctx)
     {
-        var path = ctx.Request.Url?.AbsolutePath ?? "/";
-        var q = ctx.Request.QueryString;
+        var request = ctx.Request;
+        ctx.Response.Headers["Cross-Origin-Resource-Policy"] = "same-origin";
+        ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
+
+        // HTTP.sys URL prefixes route on their own rules. Check both socket endpoints too.
+        if (request.RemoteEndPoint is not { Address: var remoteAddress } || !IPAddress.IsLoopback(remoteAddress)
+            || request.LocalEndPoint is not { Address: var localAddress } || !IPAddress.IsLoopback(localAddress)
+            || !string.Equals(request.Headers["Host"], _host, StringComparison.Ordinal))
+        {
+            Write(ctx, 403, "{\"error\":\"loopback host required\"}");
+            return;
+        }
+
+        if (request.HttpMethod == "POST")
+        {
+            if (!string.Equals(request.Headers["Origin"], _origin, StringComparison.Ordinal))
+            {
+                Write(ctx, 403, "{\"error\":\"same-origin request required\"}");
+                return;
+            }
+            if (!MediaTypeHeaderValue.TryParse(request.ContentType, out var contentType)
+                || !string.Equals(contentType.MediaType, "application/json", StringComparison.OrdinalIgnoreCase))
+            {
+                Write(ctx, 415, "{\"error\":\"application/json required\"}");
+                return;
+            }
+        }
+        else if (request.HttpMethod != "GET")
+        {
+            Write(ctx, 405, "{\"error\":\"method not allowed\"}");
+            return;
+        }
+
+        var path = request.Url?.AbsolutePath ?? "/";
+        var q = request.QueryString;
         var s = _state();
 
         switch (path)
         {
             case "/":
-                WriteHtml(ctx, DashboardHtml.Page);
+                WriteDashboard(ctx);
                 break;
 
             case "/health":
@@ -241,15 +254,6 @@ public sealed class ApiServer : IDisposable
                 }
                 else if (ctx.Request.HttpMethod == "POST")
                 {
-                    // CSRF / DNS-rebinding guard: only honor writes whose Host header is the loopback
-                    // name we bind to. A page on another origin that rebinds DNS to 127.0.0.1 still
-                    // sends its own hostname in Host, so this rejects drive-by writes. (Reads are
-                    // already unreadable cross-origin since we emit no Access-Control-Allow-Origin.)
-                    if (!IsLoopbackHost(ctx.Request))
-                    {
-                        Write(ctx, 403, JsonSerializer.Serialize(new { error = "forbidden host" }, Json));
-                        break;
-                    }
                     var applied = ApplySettings(ReadBody(ctx));
                     Write(ctx, 200, JsonSerializer.Serialize(new { ok = true, applied, settings = ReadSettings() }, Json));
                 }
@@ -268,14 +272,6 @@ public sealed class ApiServer : IDisposable
                 }
                 else if (ctx.Request.HttpMethod == "POST")
                 {
-                    // Same CSRF / DNS-rebinding guard as POST /api/settings: only honor writes whose
-                    // Host header is our loopback name. (This is draw-only selection — it never sends
-                    // input to the game — but we still gate it so a cross-origin page can't drive it.)
-                    if (!IsLoopbackHost(ctx.Request))
-                    {
-                        Write(ctx, 403, JsonSerializer.Serialize(new { error = "forbidden host" }, Json));
-                        break;
-                    }
                     ApplyNav(ReadBody(ctx));
                     Write(ctx, 200, JsonSerializer.Serialize(new { ok = true, selected = NavSelection() }, Json));
                 }
@@ -294,12 +290,6 @@ public sealed class ApiServer : IDisposable
                 }
                 else if (ctx.Request.HttpMethod == "POST")
                 {
-                    // Same CSRF / DNS-rebinding guard as the other writes: loopback Host only.
-                    if (!IsLoopbackHost(ctx.Request))
-                    {
-                        Write(ctx, 403, JsonSerializer.Serialize(new { error = "forbidden host" }, Json));
-                        break;
-                    }
                     ApplyHidden(ReadBody(ctx));
                     Write(ctx, 200, JsonSerializer.Serialize(new { ok = true, patterns = _hidden.All }, Json));
                 }
@@ -343,13 +333,8 @@ public sealed class ApiServer : IDisposable
                 break;
 
             case "/api/prices":
-                // PriceBook status — league, loaded count, rates, last fetch (dashboard ground-item panel).
+                // Offline cache status for the dashboard pricing panel.
                 Write(ctx, 200, JsonSerializer.Serialize(_prices?.Invoke() ?? new { loaded = false, status = "pricing unavailable" }, Json));
-                break;
-
-            case "/api/version":
-                // This build's version + latest known on GitHub + download URL (for the update banner).
-                Write(ctx, 200, JsonSerializer.Serialize(_version?.Invoke() ?? new { current = "?", latest = (string?)null, updateAvailable = false, url = "" }, Json));
                 break;
 
             case "/api/atlas":
@@ -363,7 +348,6 @@ public sealed class ApiServer : IDisposable
             {
                 // Set which atlas nodes (by element address) to highlight in-game. Draw-only; loopback-gated.
                 if (ctx.Request.HttpMethod != "POST") { Write(ctx, 405, JsonSerializer.Serialize(new { error = "method not allowed" }, Json)); break; }
-                if (!IsLoopbackHost(ctx.Request)) { Write(ctx, 403, JsonSerializer.Serialize(new { error = "forbidden host" }, Json)); break; }
                 var els = new List<long>();
                 try
                 {
@@ -383,7 +367,6 @@ public sealed class ApiServer : IDisposable
             {
                 // Set the active atlas highlight rules (content tags). Only matching nodes draw in-game.
                 if (ctx.Request.HttpMethod != "POST") { Write(ctx, 405, JsonSerializer.Serialize(new { error = "method not allowed" }, Json)); break; }
-                if (!IsLoopbackHost(ctx.Request)) { Write(ctx, 403, JsonSerializer.Serialize(new { error = "forbidden host" }, Json)); break; }
                 var rules = new List<(string tag, string color, bool track, bool nav, bool arrow)>();
                 try
                 {
@@ -421,11 +404,6 @@ public sealed class ApiServer : IDisposable
                 }
                 else if (ctx.Request.HttpMethod == "POST")
                 {
-                    if (!IsLoopbackHost(ctx.Request))
-                    {
-                        Write(ctx, 403, JsonSerializer.Serialize(new { error = "forbidden host" }, Json));
-                        break;
-                    }
                     ApplyLandmarks(ReadBody(ctx));
                     Write(ctx, 200, JsonSerializer.Serialize(new { ok = true, entries = _landmarkStore.All() }, Json));
                 }
@@ -444,11 +422,6 @@ public sealed class ApiServer : IDisposable
                 }
                 else if (ctx.Request.HttpMethod == "POST")
                 {
-                    if (!IsLoopbackHost(ctx.Request))
-                    {
-                        Write(ctx, 403, JsonSerializer.Serialize(new { error = "forbidden host" }, Json));
-                        break;
-                    }
                     ApplyDisplayRules(ReadBody(ctx));
                     Write(ctx, 200, JsonSerializer.Serialize(new { ok = true, rules = _displayRules.All }, Json));
                 }
@@ -467,9 +440,8 @@ public sealed class ApiServer : IDisposable
 
     /// <summary>
     /// The settings the dashboard may read AND write. Covers radar/visual options plus auto-flask
-    /// tuning (thresholds, cooldowns, keys). All writes are loopback-Host-gated (see Handle), so a
-    /// cross-origin site can't reach them. The API port is read-only here (changing it needs a
-    /// restart). This object also doubles as the GET payload.
+    /// tuning (thresholds, cooldowns, keys). All writes require a same-origin request on loopback.
+    /// The API port is read-only here because changing it needs a restart.
     /// </summary>
     private object ReadSettings() => new
     {
@@ -501,7 +473,7 @@ public sealed class ApiServer : IDisposable
         styles = _settings.Styles,   // per-item icon shapes/colors/sizes + mechanic overrides
         hpBars = _settings.HpBars,   // monster HP-bar geometry (width/height/offset)
         terrain = _settings.Terrain, // walkable-terrain bitmap colors/transparency
-        groundItems = _settings.GroundItems, // ground-item value overlay (enabled / highlight threshold / league)
+        groundItems = _settings.GroundItems, // ground-item value overlay (enabled / thresholds / categories)
         hoverPrice = _settings.HoverPrice, // hover-tooltip price chip (enabled / highlight threshold)
         monoliths = _settings.Monoliths, // runeshape-monolith (expedition) reward overlay + value gate
         currencyExchange = _settings.CurrencyExchange, // currency-exchange order-book depth panel (enabled / max rows)
@@ -571,7 +543,12 @@ public sealed class ApiServer : IDisposable
                     if (TryParseTerrain(p.Value, out var terrain)) { _settings.Terrain = terrain; applied.Add(p.Name); }
                     break;
                 case "groundItems" when p.Value.ValueKind == JsonValueKind.Object:
-                    if (TryParseGroundItems(p.Value, out var gi)) { _settings.GroundItems = gi; applied.Add(p.Name); }
+                    if (TryParseGroundItems(p.Value, out var gi))
+                    {
+                        gi.League = _settings.GroundItems.League;
+                        _settings.GroundItems = gi;
+                        applied.Add(p.Name);
+                    }
                     break;
                 case "hoverPrice" when p.Value.ValueKind == JsonValueKind.Object:
                     if (TryParseHoverPrice(p.Value, out var hp)) { _settings.HoverPrice = hp; applied.Add(p.Name); }
@@ -750,7 +727,6 @@ public sealed class ApiServer : IDisposable
             parsed.CurrencyMinEx = Math.Max(0, parsed.CurrencyMinEx);
             parsed.OtherMinEx = Math.Max(0, parsed.OtherMinEx);
             parsed.MinQuantity = Math.Clamp(parsed.MinQuantity, 0, 100000);
-            parsed.League = (parsed.League ?? "").Trim();
             parsed.Categories = (parsed.Categories ?? new())
                 .Where(c => !string.IsNullOrWhiteSpace(c)).Distinct(StringComparer.OrdinalIgnoreCase).Take(32).ToList();
             g = parsed;
@@ -972,14 +948,6 @@ public sealed class ApiServer : IDisposable
     }
 
 
-    private static bool IsLoopbackHost(HttpListenerRequest req)
-    {
-        var host = req.UserHostName; // includes port, e.g. "localhost:7777"
-        if (string.IsNullOrEmpty(host)) return false;
-        var name = host.Split(':')[0];
-        return name is "localhost" or "127.0.0.1" or "[::1]" or "::1";
-    }
-
     private static string ReadBody(HttpListenerContext ctx)
     {
         using var r = new StreamReader(ctx.Request.InputStream, ctx.Request.ContentEncoding);
@@ -994,19 +962,22 @@ public sealed class ApiServer : IDisposable
         var bytes = Encoding.UTF8.GetBytes(body);
         ctx.Response.StatusCode = status;
         ctx.Response.ContentType = "application/json";
-        // Read-only API: no Access-Control-Allow-Origin header, so a browser on another origin
-        // cannot read these responses. The dashboard is served same-origin from "/".
         ctx.Response.Headers["Cache-Control"] = "no-store";
         ctx.Response.ContentLength64 = bytes.Length;
         ctx.Response.OutputStream.Write(bytes, 0, bytes.Length);
         ctx.Response.OutputStream.Close();
     }
 
-    private static void WriteHtml(HttpListenerContext ctx, string html)
+    private static void WriteDashboard(HttpListenerContext ctx)
     {
+        var nonce = Convert.ToBase64String(RandomNumberGenerator.GetBytes(18));
+        var html = DashboardHtml.Page.Replace(DashboardHtml.ScriptNonceToken, nonce, StringComparison.Ordinal);
         var bytes = Encoding.UTF8.GetBytes(html);
         ctx.Response.StatusCode = 200;
         ctx.Response.ContentType = "text/html; charset=utf-8";
+        ctx.Response.Headers["Content-Security-Policy"] =
+            $"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; img-src data:; " +
+            "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
         ctx.Response.Headers["Cache-Control"] = "no-store";
         ctx.Response.ContentLength64 = bytes.Length;
         ctx.Response.OutputStream.Write(bytes, 0, bytes.Length);

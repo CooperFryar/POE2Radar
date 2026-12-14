@@ -31,6 +31,7 @@ public sealed class DevTreeServer : IDisposable
     private readonly MemoryReader _reader;
     private readonly Poe2Live _live;          // chain resolver (resolved live per request)
     private readonly HttpListener _listener = new();
+    private readonly Uri _localAddress;
     private volatile bool _running;
 
     private static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
@@ -39,7 +40,8 @@ public sealed class DevTreeServer : IDisposable
     {
         _reader = reader;
         _live = new Poe2Live(reader, gameStateSlot);
-        _listener.Prefixes.Add($"http://localhost:{port}/");
+        _localAddress = new Uri($"http://127.0.0.1:{port}/");
+        _listener.Prefixes.Add(_localAddress.AbsoluteUri);
     }
 
     public void Start()
@@ -64,6 +66,24 @@ public sealed class DevTreeServer : IDisposable
 
     private void Handle(HttpListenerContext ctx)
     {
+        var request = ctx.Request;
+        if (request.RemoteEndPoint is not { Address: var peer } || !IPAddress.IsLoopback(peer) ||
+            request.LocalEndPoint is not { Address: var local } || !IPAddress.IsLoopback(local) ||
+            !string.Equals(request.UserHostName, _localAddress.Authority, StringComparison.Ordinal))
+        {
+            ctx.Response.StatusCode = 403;
+            ctx.Response.Close();
+            return;
+        }
+
+        if (request.HttpMethod != "GET")
+        {
+            ctx.Response.StatusCode = 405;
+            ctx.Response.Headers["Allow"] = "GET";
+            ctx.Response.Close();
+            return;
+        }
+
         var path = ctx.Request.Url?.AbsolutePath ?? "/";
         var q = ctx.Request.QueryString;
         switch (path)
@@ -437,6 +457,7 @@ public sealed class DevTreeServer : IDisposable
         ctx.Response.StatusCode = 200;
         ctx.Response.ContentType = "text/html; charset=utf-8";
         ctx.Response.Headers["Cache-Control"] = "no-store";
+        ctx.Response.Headers["Content-Security-Policy"] = "default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'";
         ctx.Response.ContentLength64 = bytes.Length;
         ctx.Response.OutputStream.Write(bytes, 0, bytes.Length);
         ctx.Response.OutputStream.Close();

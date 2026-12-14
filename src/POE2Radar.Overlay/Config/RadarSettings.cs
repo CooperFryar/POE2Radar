@@ -424,11 +424,7 @@ public sealed class TerrainSettings
 }
 
 /// <summary>
-/// Ground-item value overlay: draws a dropped UNIQUE's resolved name + Exalted price over its in-world
-/// loot icon (so unidentified uniques reveal what they are), with a border when the value clears
-/// <see cref="HighlightMinEx"/>. Prices come from the PriceBook (poe.ninja). <see cref="League"/> blank =
-/// auto-detect the current league; set it to override. <see cref="MinQuantity"/> filters low-volume
-/// mislistings out of the overlay.
+/// Settings for the Runeshape monolith reward overlay. Values come from the local price cache.
 /// </summary>
 public sealed class MonolithSettings
 {
@@ -459,6 +455,7 @@ public sealed class CurrencyExchangeSettings
     public bool Collapsed { get; set; } = false; // card shrunk to a small "expand" tab (click to toggle)
 }
 
+/// <summary>Settings for the ground-item value overlay. Values come from the local price cache.</summary>
 public sealed class GroundItemSettings
 {
     public bool Enabled { get; set; } = true;
@@ -472,7 +469,7 @@ public sealed class GroundItemSettings
     // listing count is FLAGGED with a "?" suffix rather than hidden, so a possible mislisting still shows but
     // reads as uncertain. A reported volume of 0 = "no volume data" (many legit fungibles), never flagged.
     public int MinQuantity { get; set; } = 2;
-    public string League { get; set; } = "";             // SHARED price league (ground + hover); blank = auto-detect current league
+    public string League { get; set; } = "";            // Retains the stored preference from older configurations.
     // Draw the value chip ON the game's own loot tag (game-computed rect → no projection, no jitter) for
     // everything the game already names (currency/runes/essences/fragments/identified uniques), matched by
     // the tag's text. UNIDENTIFIED uniques (name hidden by the game) always use the world-projected reveal.

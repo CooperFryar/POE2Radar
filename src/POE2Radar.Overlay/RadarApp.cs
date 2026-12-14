@@ -55,7 +55,6 @@ public sealed class RadarApp : IDisposable
     private int _displayRulesGen;
     private int _landmarkStoreGen;
     private int _appliedClusterGap;
-    private string _appliedLeague = "";
     private nint _areaInstanceForApi;   // current AreaInstance, for the /api/tiles tile-path lookup
     private nint _inGameStateForApi;    // current InGameState, for the /api/atlas node read
     private volatile RadarState _state = RadarState.Empty;
@@ -153,7 +152,6 @@ public sealed class RadarApp : IDisposable
     // Live atlas zoom (= canvas/node scale @ +0x130; 0.85 max-out … larger zoomed in). relPos is read
     // live (pan baked in) and the projection scales by this zoom, so rings track pan AND zoom.
     private volatile float _atlasZoom = 0.85f;
-    private volatile UpdateChecker.Result? _update;   // GitHub version check (best-effort, set async at startup)
     // Atlas projection is derived live from the game window height (UIscale = winH/1600 × live zoom) in
     // AtlasProjection — resolution-correct, no calibration. (The 1080p reference: scale = (1080/1600)×0.85
     // ≈ 0.574 at max zoom-out, offset 0.)
@@ -550,31 +548,20 @@ public sealed class RadarApp : IDisposable
         _live.CuratedLookup = _landmarkStore.Lookup;
         _landmarkStoreGen = _landmarkStore.Generation;
         _modCatalog = new ModCatalog(Path.Combine(ConfigDir, "known_mods.json"));
-        _priceBook = new Pricing.PriceBook(Path.Combine(ConfigDir, "price_cache.json"), _settings.GroundItems.League);
+        _priceBook = new Pricing.PriceBook(Path.Combine(ConfigDir, "price_cache.json"));
         Console.WriteLine($"Hidden entities: {_hidden.Count} pattern(s); display rules: {_displayRules.Count}; known mods: {_modCatalog.Count}");
         _api = new ApiServer(() => _state, _settings, GetNavSelection, ToggleNavTarget, ClearNavSelection,
                              _hidden, _displayRules, _landmarkStore, CurrentTilePaths, () => _modCatalog.All, PricesJson, AtlasJson, SetAtlasSelection,
-                             SetAtlasHighlight, VersionJson, _settings.ApiPort);
-        try { _api.Start(); Console.WriteLine($"API on http://localhost:{_settings.ApiPort} (dashboard at /)"); }
+                             SetAtlasHighlight, port: _settings.ApiPort);
+        try { _api.Start(); Console.WriteLine($"Dashboard at {DashboardUrl}"); }
         catch (Exception ex) { Console.Error.WriteLine($"API server disabled: {ex.Message}"); }
         Console.WriteLine("Hotkeys: F6=add nearest path target  F7=clear path targets  "
                           + "F8=auto-flask  F9=quit  F12=open dashboard");
         Console.WriteLine("         F10 (Atlas open) = inspect hovered tile (dumps map name + code + content"
                           + " to console for web-UI filters) and set route START->END (3rd press resets)");
-        // Best-effort version check against GitHub (non-blocking; never fails startup).
-        _ = Task.Run(async () =>
-        {
-            var u = await UpdateChecker.CheckAsync();
-            _update = u;
-            if (u.UpdateAvailable)
-                Console.WriteLine($"\n*** UPDATE AVAILABLE: {u.Latest} — you have v{u.Current}. Download: {u.Url} ***\n");
-            else
-                Console.WriteLine($"POE2Radar v{u.Current}" + (u.Latest != null ? " (up to date)." : " (update check unavailable)."));
-        });
+        Console.WriteLine($"POE2Radar v{typeof(RadarApp).Assembly.GetName().Version?.ToString(3)}");
     }
 
-    /// <summary>API (/api/version): this build's version + the latest known on GitHub + a download URL.
-    /// Lets the dashboard show an "update available" banner. Null-ish until the async check completes.</summary>
     /// <summary>PriceBook status for the dashboard ground-item panel.</summary>
     private object PricesJson() => new
     {
@@ -583,21 +570,9 @@ public sealed class RadarApp : IDisposable
         count = _priceBook.ItemCount,
         exPerDivine = _priceBook.ExPerDivine,
         exPerChaos = _priceBook.ExPerChaos,
-        lastFetchUtc = _priceBook.LastFetchUtc,
+        lastFetchUtc = _priceBook.SnapshotUtc,
         status = _priceBook.Status,
     };
-
-    private object VersionJson()
-    {
-        var u = _update;
-        return new
-        {
-            current = u?.Current ?? UpdateChecker.Current,
-            latest = u?.Latest,
-            updateAvailable = u?.UpdateAvailable ?? false,
-            url = u?.Url ?? UpdateChecker.ReleasesPage,
-        };
-    }
 
     public void Run()
     {
@@ -1380,16 +1355,6 @@ public sealed class RadarApp : IDisposable
             _live.LandmarkClusterGap = _appliedClusterGap;
             _live.InvalidateLandmarks();
         }
-        // Live-apply a changed price league (dashboard/config edit) → re-fetch for that league.
-        if (_settings.GroundItems.League != _appliedLeague)
-        {
-            _appliedLeague = _settings.GroundItems.League;
-            _priceBook.SetLeagueOverride(_appliedLeague);
-        }
-        // Auto-detect the league from game memory (HC vs SC) so prices match the character's actual
-        // league when no manual override is set. Cached per area in Poe2Live; SetDetectedLeague no-ops
-        // unless it changed (and triggers a re-fetch only while auto-detecting).
-        _priceBook.SetDetectedLeague(_live.LeagueName(areaInstance));
         _landmarks = _live.Landmarks(areaInstance); // cached per area in Poe2Live
 
         // Decide which mobs get an HP bar + their style ONCE here (rule resolve + colour parse) —
@@ -1398,7 +1363,6 @@ public sealed class RadarApp : IDisposable
         var hpSpecs = BuildHpSpecs();
 
         // Resolve + price unique ground drops (art basename → name + ex value) for the loot overlay.
-        _priceBook.RefreshIfDue();
         var itemLabels = BuildItemLabels();
 
         // Atlas F10 route — ReadNodes is cheap when the atlas is closed (it gates on the atlas
@@ -2748,11 +2712,12 @@ public sealed class RadarApp : IDisposable
         _settings.Save();
     }
 
-    /// <summary>Open the web dashboard in the user's default browser (F12). Launches a browser only —
-    /// nothing is sent to the game.</summary>
+    private string DashboardUrl => $"http://127.0.0.1:{_settings.ApiPort}/";
+
+    /// <summary>Open the local dashboard in the user's default browser (F12).</summary>
     private void OpenDashboard()
     {
-        var url = $"http://localhost:{_settings.ApiPort}/";
+        var url = DashboardUrl;
         try
         {
             Console.WriteLine($"F12 — opening {url}");

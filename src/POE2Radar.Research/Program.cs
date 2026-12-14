@@ -2750,7 +2750,7 @@ static int RunDevTree(ProcessHandle process, MemoryReader reader, int port)
     using var server = new DevTreeServer(reader, slot, port);
     try { server.Start(); }
     catch (Exception ex) { Console.Error.WriteLine($"Could not start server on port {port}: {ex.Message}"); return 1; }
-    Console.WriteLine($"DevTree (GameState slot 0x{slot:X}) serving at http://localhost:{port}/");
+    Console.WriteLine($"DevTree (GameState slot 0x{slot:X}) serving at http://127.0.0.1:{port}/");
     Console.WriteLine("Open it in a browser. Ctrl+C to stop.");
     Thread.Sleep(Timeout.Infinite);
     return 0;
@@ -6673,8 +6673,16 @@ static int RunAtlasCorr(ProcessHandle process, MemoryReader reader, bool solve, 
     try
     {
         var body = System.Text.Json.JsonSerializer.Serialize(new { atlasScale = sol[0], atlasShearX = sol[1], atlasOffX = sol[2], atlasShearY = sol[3], atlasScaleY = sol[4], atlasOffY = sol[5], atlasPersX = sol[6], atlasPersY = sol[7] });
-        using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(5) };
-        var resp = http.PostAsync("http://localhost:7777/api/settings", new System.Net.Http.StringContent(body, System.Text.Encoding.UTF8, "application/json")).Result;
+        using var http = new System.Net.Http.HttpClient(new System.Net.Http.HttpClientHandler
+        {
+            UseProxy = false,
+            AllowAutoRedirect = false,
+        }) { Timeout = TimeSpan.FromSeconds(5) };
+        const string dashboard = "http://127.0.0.1:7777";
+        http.DefaultRequestHeaders.Add("Origin", dashboard);
+        using var content = new System.Net.Http.StringContent(body, System.Text.Encoding.UTF8, "application/json");
+        using var resp = http.PostAsync(dashboard + "/api/settings", content).GetAwaiter().GetResult();
+        resp.EnsureSuccessStatusCode();
         Console.WriteLine($"POST /api/settings -> {(int)resp.StatusCode}. Homography applied; verify in-game.");
     }
     catch (Exception e) { Console.WriteLine($"(POST failed: {e.Message})"); }

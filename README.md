@@ -1,4 +1,4 @@
-# POE2Radar
+# POE2Radar Offline
 
 An external, mostly read-only **map/radar overlay for Path of Exile 2**.
 
@@ -6,9 +6,11 @@ It attaches to the PoE2 client, reads game state directly out of process memory 
 hooks), and draws a terrain + entity overlay on top of the game's map — plus an optional auto-flask
 quality-of-life feature.
 
-> ⚠️ **Use at your own risk.** This reads another process's memory and can send keystrokes to the
-> game. Automating input may violate Path of Exile's Terms of Service and could put your account at
-> risk. This is a personal/educational tool — you are responsible for how you use it.
+The overlay runs without outbound internet requests. Its dashboard serves game data over the local
+loopback interface at `http://127.0.0.1:7777`. Settings and any pricing cache are stored on disk.
+
+The overlay reads the game's process memory. Using it can put your account at risk under the
+[Grinding Gear Games third-party policy](https://www.pathofexile.com/developer/docs#policy).
 
 ## Features
 
@@ -23,9 +25,10 @@ quality-of-life feature.
   off-screen arrows to tracked maps, and auto-routes: shortest-hop route lines from where you are
   to every tracked tile, with hop counts. Track boss tiers (Deadly, Twinned, …), special maps
   (Citadels, Towers, Unique maps), and any content type; biome-coloured borders on tracked labels.
-- **Loot values** — prices dropped items from poe.ninja and draws the value on the drop / its loot
-  tag, including revealing what **unidentified uniques** are. Filter by category and value floor.
-- **League reward values** — see what a reward is worth before you commit: value chips on every
+- **Loot values** — reads market prices from an existing `config/price_cache.json` created by the
+  upstream overlay. Place a copy next to the local settings and restart to load it. Prices remain
+  dated to the cache snapshot. With no cache, monetary estimates are unavailable.
+- **League reward values** — when a local price cache is available, value chips on every
   **Ritual** tribute-shop tile, a **Runeshape monolith's** best reward and rune count shown on the
   map *before* you open it, and prices on the **Runeforge** (Runeshape Combinations) panel.
 - **Monster threat detection** — flags dangerous rare/magic monster mods and auras.
@@ -39,36 +42,30 @@ quality-of-life feature.
 - **Auto-flask** (opt-in input) — presses the life/mana flask key below a Life, Energy Shield, or
   mana threshold (selectable). Hard-gated: only when PoE2 is the foreground window, with cooldowns
   and an **F8 kill-switch**.
-- **Web dashboard** (`http://localhost:7777`, or **F12** in-game) — a local control panel: a
+- **Web dashboard** (`http://127.0.0.1:7777`, or **F12** in-game) — a local control panel: a
   searchable list of every entity/landmark you can click to navigate to, plus settings tabs (radar
-  display + icon styling, monster HP bars, atlas tracking, loot-value pricing/league, monster-mod
-  rules, auto-flask tuning). Served same-origin only; setting/navigation writes are loopback-gated.
+  display + icon styling, monster HP bars, atlas tracking, loot value display, monster-mod
+  rules, auto-flask tuning). Requests must come from loopback. Settings changes require the
+  dashboard's own origin and a JSON body.
   Read endpoints: `GET /state`, `/entities`, `/landmarks`, `/api/icons`.
 
-## Download (no build required)
+## Run the Windows build
 
-Grab the latest **`POE2Radar-vX.Y.Z-win-x64.zip`** from the
-[Releases page](https://github.com/Sikaka/POE2Radar/releases), unzip, and run `POE2Radar.Overlay.exe`
-**as Administrator** (reading another process's memory requires it) with PoE2 already running.
-The build is self-contained — no .NET install needed.
-
-Notes:
-- Windows SmartScreen may warn about an unsigned exe (expected for a community tool) — "More info →
-  Run anyway".
-- Antivirus may flag it because it reads game memory and (optionally) sends keystrokes; that's
-  inherent to what the tool does.
+Extract the Windows x64 package to a local folder. Start PoE2 and load into an area, then run
+`POE2Radar.Overlay.exe`. The packaged executable includes the .NET runtime. If process access is
+denied, the overlay may require administrator access. Pass `--no-input` to disable flask input
+for that session.
 
 ## Build from source
 
 Requires the **.NET 10 SDK**, Windows x64.
 
-```
+```powershell
 dotnet build POE2Radar.slnx
-# launch with PoE2 already running and you in a zone:
-src\POE2Radar.Overlay\bin\Debug\net10.0-windows\POE2Radar.Overlay.exe
+./publish.ps1 offline
 ```
 
-Reading another process generally requires running the overlay **as Administrator**.
+Building may contact NuGet to restore dependencies.
 
 To **exit**: right-click the **POE2Radar system-tray icon → Exit**, or press **F9** (or close the
 console window).
@@ -82,7 +79,7 @@ hotkeys, to avoid accidental presses).
 
 Three projects:
 
-- `src/POE2Radar.Core` — memory plumbing (`OpenProcess` + `ReadProcessMemory`), the PoE2 offset
+- `src/POE2Radar.Core` — memory plumbing (`OpenProcess` + `NtReadVirtualMemory`), the PoE2 offset
   table (`Game/Poe2Offsets.cs`), and the live read layer (`Game/Poe2Live.cs`).
 - `src/POE2Radar.Overlay` — the radar `.exe`: attaches, AOB-resolves the game roots, runs the tick
   loop, renders the Direct2D overlay, serves the API, and (opt-in) drives auto-flask input.
